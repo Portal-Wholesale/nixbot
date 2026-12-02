@@ -116,6 +116,7 @@ async def github_heads(
             head_ref=pull["head"].get("ref"),
         )
         for pull in pulls
+        if not pull.get("draft")
     )
     return heads
 
@@ -155,6 +156,7 @@ async def gitea_heads(
             head_ref=pull["head"].get("ref"),
         )
         for pull in pulls
+        if not pull.get("draft")
     )
     return heads
 

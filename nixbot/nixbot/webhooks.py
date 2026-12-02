@@ -212,6 +212,17 @@ class PrClosed:
 
 
 @dataclass(frozen=True)
+class PrConvertedToDraft:
+    """A pull request went back to draft. Drafts do not build, so its
+    in-flight and queued builds are cancelled."""
+
+    forge: str
+    forge_repo_id: str
+    pr_number: int
+    actor: str | None = None
+
+
+@dataclass(frozen=True)
 class PrLabeled:
     """Labels of an open pull request changed. Re-delivers
     `pull_request` so `when.labels` gates can open without a push."""
@@ -309,6 +320,7 @@ WebhookEvent = (
     ChangeRequest
     | BranchDeleted
     | PrClosed
+    | PrConvertedToDraft
     | PrComment
     | PrLabeled
     | CheckRerequested
@@ -324,7 +336,7 @@ def _pr_action_builds(action: str, payload: dict[str, Any], sync_action: str) ->
     if action == "edited":
         changes = payload.get("changes") or {}
         return bool(changes.get("base") or changes.get("ref"))
-    return action in ("opened", sync_action, "reopened")
+    return action in ("opened", sync_action, "reopened", "ready_for_review")
 
 
 def _parse_pr_event(  # noqa: PLR0911
@@ -353,7 +365,15 @@ def _parse_pr_event(  # noqa: PLR0911
             pr_number=number,
             actor=_actor(forge, payload),
         )
-    if not _pr_action_builds(action, payload, sync_action):
+    if action == "converted_to_draft":
+        return PrConvertedToDraft(
+            forge=forge,
+            forge_repo_id=repo_id,
+            pr_number=number,
+            actor=_actor(forge, payload),
+        )
+    # Drafts build once marked ready for review.
+    if pr.get("draft") or not _pr_action_builds(action, payload, sync_action):
         return None
     base = pr.get("base") or {}
     base_ref = base.get("ref", "")

@@ -41,6 +41,7 @@ from nixbot.webhooks import (
     CheckRerequested,
     PrApproved,
     PrClosed,
+    PrConvertedToDraft,
 )
 from nixbot.work_queue import MAX_WORK_ATTEMPTS
 
@@ -213,8 +214,12 @@ async def test_aclose_cancels_in_flight_tasks(service: CIService) -> None:
     assert not service._tasks  # noqa: SLF001
 
 
-async def test_pr_close_discards_queued_changes(service: CIService) -> None:
-    """A queued change event for a closed PR must not build it later."""
+@pytest.mark.parametrize("stop", [PrClosed, PrConvertedToDraft])
+async def test_pr_close_discards_queued_changes(
+    service: CIService, stop: type[PrClosed | PrConvertedToDraft]
+) -> None:
+    """A queued change event for a PR closed or converted to draft must
+    not build it later."""
 
     pool = service.pool
     project_id = await seed_project(pool, "http://x")
@@ -231,7 +236,7 @@ async def test_pr_close_discards_queued_changes(service: CIService) -> None:
         )
     )
     await service.submit(
-        PrClosed(forge="github", forge_repo_id=forge_repo_id, pr_number=12)
+        stop(forge="github", forge_repo_id=forge_repo_id, pr_number=12)
     )
     handled: list[Any] = []
 
