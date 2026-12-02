@@ -27,6 +27,7 @@ from nixbot.webhooks import (
     PrApproved,
     PrClosed,
     PrComment,
+    PrConvertedToDraft,
     PrLabeled,
     WebhookEvent,
     create_webhook_router,
@@ -231,6 +232,17 @@ def test_parse_github_pr() -> None:
     # PR title must not feed the [skip ci] check.
     assert event.commit_message == ""
 
+    # Drafts build once marked ready for review.
+    payload["pull_request"]["draft"] = True
+    assert parse_github_event("pull_request", payload) is None
+    payload["action"] = "converted_to_draft"
+    assert parse_github_event("pull_request", payload) == PrConvertedToDraft(
+        forge="github", forge_repo_id="7", pr_number=12, actor="github:bob"
+    )
+    payload["action"] = "ready_for_review"
+    payload["pull_request"]["draft"] = False
+    assert isinstance(parse_github_event("pull_request", payload), ChangeRequest)
+
     payload["action"] = "closed"
     closed = parse_github_event("pull_request", payload)
     assert closed == PrClosed(
@@ -274,6 +286,7 @@ def test_parse_github_mergify_queue_pr_does_not_build() -> None:
 
     # A fork cannot opt out of its pull-request build by naming its branch.
     payload["action"] = "opened"
+    payload["pull_request"]["draft"] = False
     payload["pull_request"]["head"]["repo"] = {"id": 999}
     assert isinstance(parse_github_event("pull_request", payload), ChangeRequest)
 

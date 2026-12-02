@@ -689,6 +689,14 @@ async def test_reconcile_unbuilt_heads(pool: asyncpg.Pool) -> None:
                         "base": {"ref": "main", "sha": "base-pr6"},
                         "updated_at": "2026-06-09T09:00:00Z",
                     },
+                    {
+                        "number": 7,
+                        "draft": True,
+                        "user": {"login": "carol"},
+                        "head": {"sha": "head-draft"},
+                        "base": {"ref": "main", "sha": "base-pr7"},
+                        "updated_at": "2026-06-09T08:00:00Z",
+                    },
                 ],
             )
         return httpx.Response(404)
@@ -703,6 +711,7 @@ async def test_reconcile_unbuilt_heads(pool: asyncpg.Pool) -> None:
 
     client = gitea_client(handler)
     heads = await gitea_heads(client, project)
+    # Draft PR 7 does not build.
     assert len(heads) == 3
 
     events: list[object] = []

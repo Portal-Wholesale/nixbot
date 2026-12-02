@@ -58,6 +58,7 @@ from .webhooks import (
     PrApproved,
     PrClosed,
     PrComment,
+    PrConvertedToDraft,
     PrLabeled,
     WebhookEvent,
     is_merge_queue_branch,
@@ -271,6 +272,10 @@ class CIService:
     async def submit(self, event: WebhookEvent) -> None:
         if isinstance(event, PrClosed):
             await self._submit_pr_closed(event)
+        elif isinstance(event, PrConvertedToDraft):
+            await self._cancel_pr_work(
+                event.forge, event.forge_repo_id, event.pr_number
+            )
         elif isinstance(event, BranchDeleted):
             await self._submit_branch_deleted(event)
         elif isinstance(event, PrComment):
@@ -294,22 +299,27 @@ class CIService:
         if not event.merged:
             # A merged PR is not cancelled: the merge commit has the same
             # tree, so its push reuses the PR build.
-            project = await self.repo_store.by_forge_id(
-                event.forge, event.forge_repo_id
-            )
-            if project is not None:
-                self.orchestrator.canceller.cancel_pr(project.id_, event.pr_number)
-                await approvals_q.drop_pending_approval(
-                    self.pool, project_id=project.id_, pr_number=event.pr_number
-                )
-            # Queued events for the PR would build it after the close.
-            await q.supersede_pending_changes(
-                self.pool,
-                forge=event.forge,
-                forge_repo_id=event.forge_repo_id,
-                pr_number=event.pr_number,
+            await self._cancel_pr_work(
+                event.forge, event.forge_repo_id, event.pr_number
             )
         await self._deliver_for_pr(event, "pull_request_closed")
+
+    async def _cancel_pr_work(
+        self, forge: str, forge_repo_id: str, pr_number: int
+    ) -> None:
+        project = await self.repo_store.by_forge_id(forge, forge_repo_id)
+        if project is not None:
+            self.orchestrator.canceller.cancel_pr(project.id_, pr_number)
+            await approvals_q.drop_pending_approval(
+                self.pool, project_id=project.id_, pr_number=pr_number
+            )
+        # Queued events for the PR would build it later.
+        await q.supersede_pending_changes(
+            self.pool,
+            forge=forge,
+            forge_repo_id=forge_repo_id,
+            pr_number=pr_number,
+        )
 
     async def _submit_branch_deleted(self, event: BranchDeleted) -> None:
         project = await self.repo_store.by_forge_id(event.forge, event.forge_repo_id)
