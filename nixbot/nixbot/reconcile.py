@@ -1,4 +1,4 @@
-"""Startup reconciliation: after downtime, build the
+"""Startup reconciliation (and the periodic catch-up): build the
 default-branch head and open-PR heads that have no build record yet.
 
 Runs after crash recovery. Duplicates are resolved by the
@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from .db_gen import maintenance as q
+from .db_gen import work_queue as wq
 from .webhooks import ChangeRequest
+from .work_queue import change_dedup_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -217,6 +219,13 @@ async def is_built(pool: asyncpg.Pool, project_id: int, commit_sha: str) -> bool
     )
 
 
+async def _change_in_flight(
+    pool: asyncpg.Pool, project: RepoRecord, commit_sha: str
+) -> bool:
+    key = change_dedup_key(project.forge, project.forge_repo_id, commit_sha)
+    return await wq.work_item_in_flight(pool, kind="change", dedup_key=key) is not None
+
+
 async def reconcile_repo(
     pool: asyncpg.Pool,
     project: RepoRecord,
@@ -235,6 +244,10 @@ async def reconcile_repo(
         if first_contact and head.pr_number is not None:
             continue
         if await is_built(pool, project.id_, head.commit_sha):
+            continue
+        if await _change_in_flight(pool, project, head.commit_sha):
+            # Queued or running already (a busy host can take hours to
+            # get to it). The catch-up pass must not queue it again.
             continue
         logger.info(
             "reconciliation: building unbuilt head",

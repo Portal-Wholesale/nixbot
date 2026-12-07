@@ -60,7 +60,8 @@ from .executor import (
     build_log_dir,
     effect_run_log_path,
 )
-from .gitrepo import MergeConflictError, pr_refspec
+from .forge import ForgeError
+from .gitrepo import GitError, MergeConflictError, pr_refspec
 from .repo_config import CONFIG_FILENAMES
 from .repo_config import BranchConfig as RepoBranchConfig
 from .web.logs import LogRegistry
@@ -98,6 +99,18 @@ logger = logging.getLogger(__name__)
 
 def default_effects() -> EffectsBackend:
     return NixEffects()
+
+
+class CheckoutError(Exception):
+    """Fetching or checking out a change failed before any build record
+    existed: git failed, or minting a fresh forge token for it did. The
+    caller retries `transient` failures and otherwise records the
+    failure with `Orchestrator.fail_change`, so the head never ends up
+    with no build and no status."""
+
+    def __init__(self, error: GitError | ForgeError) -> None:
+        super().__init__(f"checkout failed: {error}")
+        self.transient = error.transient
 
 
 class EvalRunnerLike(Protocol):
@@ -367,8 +380,8 @@ class Orchestrator:
         refspecs = ["+refs/heads/*:refs/heads/*"]
         if event.pr_number is not None:
             refspecs.append(pr_refspec(repo.forge, event.pr_number))
-        await self.repos.fetch(repo.key, repo.clone_url, refspecs, credentials)
         try:
+            await self.repos.fetch(repo.key, repo.clone_url, refspecs, credentials)
             worktree = await self.repos.checkout_for_build(
                 repo.key,
                 f"{repo.id}-{event.commit_sha[:12]}",
@@ -378,22 +391,9 @@ class Orchestrator:
             )
         except MergeConflictError as e:
             # Merge conflict: failed build, status on the head SHA.
-            build = await db.create_failed_build(
-                self.pool,
-                repo.id,
-                event.commit_sha,
-                event.branch,
-                str(e),
-                pr_number=event.pr_number,
-                pr_author=event.pr_author,
-            )
-            await self.reporter.eval_finished(
-                event, build, EvalReport(success=False, error=str(e))
-            )
-            await self.reporter.build_finished(
-                event, build, BuildResult(BuildStatus.FAILED, 0, [])
-            )
-            return build
+            return await self.fail_change(event, str(e))
+        except (GitError, ForgeError) as e:
+            raise CheckoutError(e) from e
 
         try:
             tree_hash = await worktree.tree_hash()
@@ -428,6 +428,27 @@ class Orchestrator:
             return build
         finally:
             await self.repos.remove_worktree(worktree)
+
+    async def fail_change(self, event: ChangeEvent, error: str) -> BuildRecord:
+        """A failed build for a change that never got a tree hash (merge
+        conflict, or a checkout that kept failing). The failure is
+        reported on the head SHA."""
+        build = await db.create_failed_build(
+            self.pool,
+            event.repo.id,
+            event.commit_sha,
+            event.branch,
+            error,
+            pr_number=event.pr_number,
+            pr_author=event.pr_author,
+        )
+        await self.reporter.eval_finished(
+            event, build, EvalReport(success=False, error=error)
+        )
+        await self.reporter.build_finished(
+            event, build, BuildResult(BuildStatus.FAILED, 0, [])
+        )
+        return build
 
     async def _dispatch_build(  # noqa: PLR0913
         self,

@@ -40,8 +40,10 @@ from .forge_pr import ForgePrClient
 from .gitrepo import (
     CredentialsProvider,
     FetchCredentials,
+    GitError,
     StaticCredentialsProvider,
 )
+from .orchestrator import CheckoutError
 from .recovery import (
     cleanup_old_builds,
     cleanup_orphan_log_dirs,
@@ -69,6 +71,7 @@ from .work_queue import (
     TransientError,
     WorkItem,
     WorkQueue,
+    change_dedup_key,
     work_retry_delay,
 )
 
@@ -95,6 +98,12 @@ _STATIC_CREDENTIALS = StaticCredentialsProvider()
 DISCOVERY_INTERVAL = 60 * 60
 REFRESH_COOLDOWN = 60
 MAINTENANCE_INTERVAL = 60 * 60
+# Catch-up for open heads that ended up with no build record (a missed
+# webhook, or a change item that failed for good). Runs the startup
+# reconciliation over all open PRs, not just those updated since the
+# watermark: the watermark has long passed a head whose item failed
+# after hours in the queue.
+CATCH_UP_INTERVAL = 15 * 60
 
 
 class PullBasedCredentialsProvider:
@@ -222,6 +231,8 @@ class CIService:
     # which any logged-in user can press.
     _discovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _last_discovery: float = 0.0
+    # Set once the startup reconciliation ran. Gates the catch-up loop.
+    _reconciled: asyncio.Event = field(default_factory=asyncio.Event)
     # Wakes the dispatcher early on local enqueues and completions.
     _work_event: asyncio.Event = field(default_factory=asyncio.Event)
     # Process start (DB clock when constructed via bootstrap): effect
@@ -403,12 +414,10 @@ class CIService:
         await self.restart_build(build_id)
 
     async def _submit_change(self, change: ChangeRequest) -> None:
-        """Enqueue only. The dispatcher runs _process_change. The key
-        serializes deliveries of one commit, not of one branch:
-        supersede needs newer commits to run concurrently."""
+        """Enqueue only. The dispatcher runs _process_change."""
         await self.enqueue_work(
             "change",
-            f"change-{change.forge}-{change.forge_repo_id}-{change.commit_sha}",
+            change_dedup_key(change.forge, change.forge_repo_id, change.commit_sha),
             dataclasses.asdict(change),
         )
 
@@ -470,9 +479,16 @@ class CIService:
             return
         info = repo_info(project)
         async with self.fetch_credentials(info) as credentials:
-            await self._process_change_scoped(
-                project, info, change, credentials, last_attempt=last_attempt
-            )
+            try:
+                await self._process_change_scoped(
+                    project, info, change, credentials, last_attempt=last_attempt
+                )
+            except GitError as e:
+                # Fetches ahead of the checkout (approval gate, tag
+                # peeling, branch config) hit the same forge outages.
+                if e.transient and not last_attempt:
+                    raise TransientError(str(e)) from e
+                raise
 
     async def _process_change_scoped(
         self,
@@ -531,7 +547,18 @@ class CIService:
             change=dataclasses.asdict(change),
             released_from_deferral=change.released_from_deferral,
         )
-        await self.orchestrator.handle_change_event(event, credentials)
+        try:
+            await self.orchestrator.handle_change_event(event, credentials)
+        except CheckoutError as e:
+            if e.transient and not last_attempt:
+                raise TransientError(str(e)) from e
+            # Out of retries, or not worth one: a failed build with a
+            # status on the head instead of a head with no checks.
+            logger.warning(
+                "change checkout failed, recording a failed build",
+                extra={"repo": info.name, "commit": change.commit_sha},
+            )
+            await self.orchestrator.fail_change(event, str(e))
 
     async def _peel_tag(
         self,
@@ -959,9 +986,21 @@ class CIService:
                     # forge outage at startup does not skip it.
                     await self.reconcile_once()
                     reconciled = True
+                    self._reconciled.set()
             except Exception:
                 logger.exception("project discovery failed")
             await asyncio.sleep(DISCOVERY_INTERVAL)
+
+    async def catch_up_loop(self) -> None:
+        """Periodically re-run the startup reconciliation over every
+        open head, once the startup pass has run."""
+        await self._reconciled.wait()
+        while True:
+            await asyncio.sleep(CATCH_UP_INTERVAL)
+            try:
+                await discovery.reconcile_once(self, all_open=True)
+            except Exception:
+                logger.exception("catch-up reconciliation failed")
 
     async def reconcile_once(self) -> None:
         await discovery.reconcile_once(self)

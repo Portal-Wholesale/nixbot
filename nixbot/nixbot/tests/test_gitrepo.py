@@ -521,3 +521,71 @@ async def test_clone_for_effect(
     )
     assert "git@github.com:" in (dest / ".git" / "config").read_text()
     assert "tok123" not in (manager.clone_path(KEY) / "config").read_text()
+
+
+# The failure seen in production: a blobless clone's lazy blob fetch
+# during `git merge` ran with an expired installation token.
+EXPIRED_TOKEN_MERGE_STDERR = (
+    "fatal: could not read Username for 'https://github.com': "
+    "terminal prompts disabled\n"
+    "fatal: could not fetch 9c1f2e3d4b5a from promisor remote\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "transient"),
+    [
+        (EXPIRED_TOKEN_MERGE_STDERR, True),
+        ("remote: Invalid username or password.\nfatal: Authentication failed", True),
+        (
+            (
+                "fatal: unable to access 'https://github.com/acme/widget/': "
+                "Could not resolve host: github.com"
+            ),
+            True,
+        ),
+        ("error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly", True),
+        (
+            (
+                "fatal: unable to access 'https://github.com/a/b/': "
+                "The requested URL returned error: 502"
+            ),
+            True,
+        ),
+        ("fatal: reference is not a tree: 0123abcd", False),
+        ("merge: deadbeef - not something we can merge", False),
+        ("fatal: bad object HEAD", False),
+    ],
+)
+def test_git_error_transient(stderr: str, *, transient: bool) -> None:
+    assert GitError(["merge"], 128, stderr).transient is transient
+
+
+async def test_run_git_refreshes_credentials_before_each_command(
+    tmp_path: Path,
+) -> None:
+    """A credentials scope can be entered long before its git commands
+    run. Each command must see the token as refreshed right before it
+    started, through the same netrc file."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine github.com login x-access-token password t0\n")
+    refreshes = 0
+    creds = FetchCredentials(netrc_file=netrc, token="t0")
+
+    async def refresh() -> None:
+        nonlocal refreshes
+        refreshes += 1
+        netrc.write_text(
+            f"machine github.com login x-access-token password t{refreshes}\n"
+        )
+        creds.token = f"t{refreshes}"
+
+    creds.refresh = refresh
+    # A shell alias reads the netrc the git process actually sees.
+    show_netrc = ["-c", 'alias.show-netrc=!cat "$HOME/.netrc"', "show-netrc"]
+    assert "password t1" in await run_git(show_netrc, credentials=creds)
+    assert "password t2" in await run_git(show_netrc, credentials=creds)
+    assert creds.token == "t2"
+    # Commands without credentials never mint.
+    await run_git(["--version"])
+    assert creds.token == "t2"

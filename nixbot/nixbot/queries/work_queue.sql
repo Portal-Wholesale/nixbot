@@ -124,3 +124,10 @@ WHERE w.status = 'running' AND EXISTS (
 DELETE FROM work_queue
 WHERE finished_at IS NOT NULL
   AND finished_at < now() - make_interval(days => sqlc.arg(retention_days)::int);
+
+-- name: WorkItemInFlight :one
+-- Whether an item with this key is still queued or running, e.g. a
+-- change the catch-up reconciliation must not submit a second time.
+SELECT 1 AS one FROM work_queue
+WHERE kind = $1 AND dedup_key = $2 AND status IN ('pending', 'running')
+LIMIT 1;

@@ -32,9 +32,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def _reconcile_project(s: CIService, project: RepoRecord) -> None:
+async def _reconcile_project(
+    s: CIService, project: RepoRecord, *, all_open: bool = False
+) -> None:
     try:
-        watermark = await s.repo_store.reconcile_watermark(project.id_)
+        # all_open: every open PR, not only those updated since the
+        # last pass (see CATCH_UP_INTERVAL).
+        watermark = (
+            None if all_open else await s.repo_store.reconcile_watermark(project.id_)
+        )
         if project.forge == "github" and s.github is not None:
             heads = await github_heads(s.github, project, watermark)
         elif project.forge == "gitea" and s.gitea is not None:
@@ -56,13 +62,14 @@ async def _reconcile_project(s: CIService, project: RepoRecord) -> None:
         )
 
 
-async def reconcile_once(s: CIService) -> None:
+async def reconcile_once(s: CIService, *, all_open: bool = False) -> None:
     """Build default-branch and open-PR heads that got no build
     record while the service was down (missed webhooks). The
     per-project watermark bounds the PR listing to PRs updated
-    since the last successful reconcile."""
+    since the last successful reconcile, unless `all_open` (the
+    periodic catch-up)."""
     for project in await s.repo_store.enabled_repos():
-        await _reconcile_project(s, project)
+        await _reconcile_project(s, project, all_open=all_open)
 
 
 async def _warn_github_webhook_misconfig(s: CIService, github: GitHubAppClient) -> None:

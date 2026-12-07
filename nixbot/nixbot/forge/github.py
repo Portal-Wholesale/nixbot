@@ -1,7 +1,7 @@
 """GitHub App auth and discovery. App JWTs are signed via openssl
 with the operator-supplied private key. Short-lived installation
-tokens are minted per installation and cached until shortly before
-expiry. Private-repo fetches get per-fetch credentials through the
+tokens are minted per installation and reused only while they have
+TOKEN_MIN_LIFETIME left. Private-repo fetches get per-fetch credentials through the
 gitrepo CredentialsProvider interface (netrc with x-access-token)."""
 
 from __future__ import annotations
@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
+
+# Installation tokens last 60 minutes. A cached token is handed out only
+# with at least this much left, so a git command (fetch, or a merge with
+# lazy promisor fetches) started with it does not outlive it.
+TOKEN_MIN_LIFETIME = timedelta(minutes=15)
+TOKEN_DEFAULT_LIFETIME = timedelta(minutes=60)
 
 
 def _base64url(data: bytes) -> str:
@@ -80,6 +86,19 @@ class _CachedToken:
     expires: datetime
 
 
+def _fresh(cached: _CachedToken) -> bool:
+    return cached.expires - datetime.now(tz=UTC) >= TOKEN_MIN_LIFETIME
+
+
+def _token_expiry(expires_at: str | None, requested_at: datetime) -> datetime:
+    """GitHub's `expires_at`, or the documented lifetime counted from
+    before the request when it is missing or unparsable."""
+    if expires_at:
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(expires_at)
+    return requested_at + TOKEN_DEFAULT_LIFETIME
+
+
 class GitHubAppClient:
     """GitHub App API client with per-installation token cache."""
 
@@ -120,13 +139,13 @@ class GitHubAppClient:
         leak into PR-controlled paths (e.g. fetch credentials)."""
         cache_key = (installation_id, repositories)
         cached = self._installation_tokens.get(cache_key)
-        if cached is not None and cached.expires > datetime.now(tz=UTC):
+        if cached is not None and _fresh(cached):
             return cached.token
         lock = self._token_locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
             # Re-check: another waiter may have minted while we blocked.
             cached = self._installation_tokens.get(cache_key)
-            if cached is not None and cached.expires > datetime.now(tz=UTC):
+            if cached is not None and _fresh(cached):
                 return cached.token
             return await self._mint_installation_token(
                 cache_key, installation_id, repositories
@@ -138,6 +157,7 @@ class GitHubAppClient:
         installation_id: int,
         repositories: tuple[str, ...] | None,
     ) -> str:
+        requested_at = datetime.now(tz=UTC)
         response = await self.http.post(
             f"{self.api_url}/app/installations/{installation_id}/access_tokens",
             headers={"Authorization": f"Bearer {await self._app_jwt()}"},
@@ -146,10 +166,10 @@ class GitHubAppClient:
         if response.status_code >= 400:  # noqa: PLR2004
             msg = f"failed to mint installation token: {response.status_code} {response.text}"
             raise ForgeError(msg, status_code=response.status_code)
-        token = response.json()["token"]
-        # GitHub installation tokens last 60 minutes. Refresh at 80%.
+        body = response.json()
+        token = body["token"]
         self._installation_tokens[cache_key] = _CachedToken(
-            token, datetime.now(tz=UTC) + timedelta(minutes=48)
+            token, _token_expiry(body.get("expires_at"), requested_at)
         )
         return token
 
@@ -310,10 +330,28 @@ class GitHubFetchCredentialsProvider:
         )
         # GitHub Enterprise: match the host git actually fetches from.
         host = urlparse(repo_url).hostname or self.host
-        with netrc_file(
-            f"machine {host} login x-access-token password {token}\n"
-        ) as netrc:
-            yield FetchCredentials(netrc_file=netrc, token=token, repo_scoped=True)
+        with netrc_file(_netrc_entry(host, token)) as netrc:
+            credentials = FetchCredentials(
+                netrc_file=netrc, token=token, repo_scoped=True
+            )
+
+            async def refresh() -> None:
+                # Cheap while the cached token has TOKEN_MIN_LIFETIME
+                # left. Rewritten in place, not replaced: eval sandboxes
+                # bind-mount this file and git's HOME symlinks to it.
+                fresh = await self.client.installation_token(
+                    installation_id, repositories=(repo_name,)
+                )
+                if fresh != credentials.token:
+                    netrc.write_text(_netrc_entry(host, fresh))
+                    credentials.token = fresh
+
+            credentials.refresh = refresh
+            yield credentials
+
+
+def _netrc_entry(host: str, token: str) -> str:
+    return f"machine {host} login x-access-token password {token}\n"
 
 
 def _repo_name_from_url(repo_url: str) -> str | None:

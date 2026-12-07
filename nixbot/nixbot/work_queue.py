@@ -110,6 +110,12 @@ class WorkQueue:
         await q.cleanup_work_queue(self.pool, retention_days=retention_days)
 
 
+def change_dedup_key(forge: str, forge_repo_id: str, commit_sha: str) -> str:
+    """Key of a `change` item. It serializes deliveries of one commit,
+    not of one branch: supersede needs newer commits to run concurrently."""
+    return f"change-{forge}-{forge_repo_id}-{commit_sha}"
+
+
 MAX_WORK_ATTEMPTS = 6
 MAX_WORK_DELAY_SECONDS = 3600
 
