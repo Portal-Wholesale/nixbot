@@ -14,6 +14,7 @@ __all__: collections.abc.Sequence[str] = (
     "finish_work_item",
     "retry_work_item",
     "settle_interrupted_work",
+    "work_item_in_flight",
 )
 
 import dataclasses
@@ -148,6 +149,12 @@ WHERE finished_at IS NOT NULL
   AND finished_at < now() - make_interval(days => $1::int)
 """
 
+WORK_ITEM_IN_FLIGHT: typing.Final[str] = """-- name: WorkItemInFlight :one
+SELECT 1 AS one FROM work_queue
+WHERE kind = $1 AND dedup_key = $2 AND status IN ('pending', 'running')
+LIMIT 1
+"""
+
 
 async def enqueue_work_item(conn: ConnectionLike, *, kind: str, dedup_key: str, payload: str, delay: float) -> int | None:
     row = await conn.fetchrow(ENQUEUE_WORK_ITEM, kind, dedup_key, payload, delay)
@@ -182,3 +189,10 @@ async def settle_interrupted_work(conn: ConnectionLike) -> None:
 
 async def cleanup_work_queue(conn: ConnectionLike, *, retention_days: int) -> None:
     await conn.execute(CLEANUP_WORK_QUEUE, retention_days)
+
+
+async def work_item_in_flight(conn: ConnectionLike, *, kind: str, dedup_key: str) -> int | None:
+    row = await conn.fetchrow(WORK_ITEM_IN_FLIGHT, kind, dedup_key)
+    if row is None:
+        return None
+    return row[0]

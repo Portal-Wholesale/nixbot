@@ -551,6 +551,7 @@ async def run_service(config: Config) -> None:
         *await start_uploaders(service.orchestrator.uploaders, service.pool),
         asyncio.create_task(_run_startup(service)),
         asyncio.create_task(service.maintenance_loop()),
+        asyncio.create_task(service.catch_up_loop()),
         asyncio.create_task(service.scheduled_effects_loop()),
         asyncio.create_task(service.work_loop()),
     ]

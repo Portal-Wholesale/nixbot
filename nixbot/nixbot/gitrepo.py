@@ -23,10 +23,11 @@ import contextlib
 import itertools
 import logging
 import os
+import re
 import shutil
 import signal
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
@@ -36,7 +37,7 @@ from nixbot_effects.tmp import secret_tmpdir
 from .environ import passthrough_env
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,29 @@ def pr_refspec(forge: str, pr_number: int) -> str:
     return f"+{ref}/*:{ref}/*"
 
 
+# stderr of git failures worth retrying: the forge was unreachable or
+# rejected (possibly expired) credentials, including the lazy blob
+# fetches a blobless clone makes from its promisor remote mid-merge or
+# mid-checkout. Anything else (unknown revision, corrupt object) is
+# deterministic, and retrying would only delay reporting it.
+_TRANSIENT_GIT_PATTERNS = (
+    r"could not read (Username|Password)",
+    r"terminal prompts disabled",
+    r"Authentication failed",
+    r"could not fetch \S+ from promisor remote",
+    r"unable to access '",
+    r"Could not resolve host",
+    r"Failed to connect to",
+    r"Connection (timed out|reset|refused)",
+    r"Operation timed out",
+    r"RPC failed",
+    r"early EOF",
+    r"the remote end hung up unexpectedly",
+    r"The requested URL returned error: (401|403|408|429|5\d\d)",
+)
+_TRANSIENT_GIT_STDERR = re.compile("|".join(_TRANSIENT_GIT_PATTERNS), re.IGNORECASE)
+
+
 class GitError(Exception):
     """A git command failed."""
 
@@ -67,12 +91,18 @@ class GitError(Exception):
         self.stderr = stderr
         super().__init__(f"git {' '.join(args)} failed ({returncode}): {stderr}")
 
+    @property
+    def transient(self) -> bool:
+        """Whether git failed talking to the forge (network, auth,
+        promisor fetch) rather than on the repository's content."""
+        return _TRANSIENT_GIT_STDERR.search(self.stderr) is not None
+
 
 class MergeConflictError(Exception):
     """Local merge of the PR head into the base branch conflicted."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class FetchCredentials:
     """Credentials for fetching a repository.
 
@@ -80,6 +110,13 @@ class FetchCredentials:
     eval only. It must be scoped to the repository being fetched.
     SSH key/known-hosts files cover per-repo SSH fetch (pull-based
     repos and the gitea.sshPrivateKeyFile option).
+
+    Short-lived tokens (GitHub App installation tokens) come with a
+    `refresh` hook. A scope can be entered long before its git commands
+    run (queued behind the per-project fetch lock on a busy host), so
+    `run_git` calls `ensure_fresh` before every command: the hook
+    re-mints a token close to expiry and rewrites `netrc_file` and
+    `token` in place.
     """
 
     netrc_file: Path | None = None
@@ -91,6 +128,13 @@ class FetchCredentials:
     token: str | None = None
     ssh_private_key_file: Path | None = None
     ssh_known_hosts_file: Path | None = None
+    refresh: Callable[[], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    async def ensure_fresh(self) -> None:
+        if self.refresh is not None:
+            await self.refresh()
 
     def git_ssh_command(self) -> str | None:
         if self.ssh_private_key_file is None and self.ssh_known_hosts_file is None:
@@ -144,6 +188,10 @@ async def run_git(
     credentials: FetchCredentials | None = None,
 ) -> str:
     """Run a git command, returning stdout. Raises GitError on failure."""
+    if credentials is not None:
+        # Any command may talk to the forge, including the lazy
+        # promisor fetches of a blobless clone during merge/checkout.
+        await credentials.ensure_fresh()
     env = {
         # Proxy/TLS/NIX_* passthrough: fetches go through libcurl,
         # which needs the proxy and CA configuration of the service.

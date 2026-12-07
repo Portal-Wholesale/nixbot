@@ -9,13 +9,14 @@ import base64
 import json
 import shutil
 import subprocess
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
 
 from nixbot.config import RepoFilters
+from nixbot.discovery import _reconcile_project
 from nixbot.forge import (
     DiscoveredRepo,
     ForgeError,
@@ -24,6 +25,7 @@ from nixbot.forge import (
     NetrcFetchCredentialsProvider,
     filter_repos,
 )
+from nixbot.forge.github import TOKEN_MIN_LIFETIME
 from nixbot.gitea_hooks import (
     register_repo_hook,
 )
@@ -42,6 +44,7 @@ from nixbot.status import (
     GitHubCheckRunPoster,
     StatusState,
 )
+from nixbot.work_queue import change_dedup_key
 
 from .support import (
     FakeGitea,
@@ -55,6 +58,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import asyncpg
+
+    from nixbot.webhooks import ChangeRequest
 
 
 def repo(owner: str, name: str, topics: tuple[str, ...] = ()) -> DiscoveredRepo:
@@ -1191,3 +1196,181 @@ async def test_sync_tolerates_in_batch_duplicates(pool: asyncpg.Pool) -> None:
     row = await store.by_forge_id("pull_based", "pull/two")
     assert row is not None
     assert row.url == "https://x/new.git"
+
+
+def _minting_transport(
+    lifetimes: list[timedelta], minted: list[str]
+) -> httpx.MockTransport:
+    """Discovery plus an access_tokens endpoint that mints a new token
+    per call, expiring after the next lifetime in `lifetimes`."""
+    base = github_transport()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/access_tokens"):
+            token = f"ghs_token_22_{len(minted)}"
+            lifetime = lifetimes[min(len(minted), len(lifetimes) - 1)]
+            minted.append(token)
+            expires = datetime.now(tz=UTC) + lifetime
+            return httpx.Response(
+                201,
+                json={
+                    "token": token,
+                    "expires_at": expires.isoformat().replace("+00:00", "Z"),
+                },
+            )
+        response = base.handler(request)  # type: ignore[attr-defined]
+        assert isinstance(response, httpx.Response)
+        return response
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl required")
+async def test_installation_token_reused_only_with_min_lifetime(
+    github_client: GitHubAppClient,
+) -> None:
+    """A cached token is handed out only while it has TOKEN_MIN_LIFETIME
+    left, judged by GitHub's expires_at, so a git command started with
+    it cannot outlive it."""
+    minted: list[str] = []
+    github_client.http = httpx.AsyncClient(
+        transport=_minting_transport(
+            [timedelta(minutes=60), timedelta(minutes=10)], minted
+        )
+    )
+    first = await github_client.installation_token(22, repositories=("repo22",))
+    assert await github_client.installation_token(22, ("repo22",)) == first
+    assert len(minted) == 1
+    # 10 minutes left is under TOKEN_MIN_LIFETIME: never reused.
+    github_client._installation_tokens[(22, ("repo22",))].expires = datetime.now(  # noqa: SLF001
+        tz=UTC
+    ) + (TOKEN_MIN_LIFETIME - timedelta(minutes=1))
+    second = await github_client.installation_token(22, ("repo22",))
+    third = await github_client.installation_token(22, ("repo22",))
+    assert len({first, second, third}) == 3
+    assert len(minted) == 3
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl required")
+async def test_github_fetch_credentials_refresh_in_place(
+    github_client: GitHubAppClient,
+) -> None:
+    """A scope entered with a token close to expiry refreshes before a
+    git command: same netrc file (eval sandboxes bind-mount it), new
+    token in it and in `token`."""
+    minted: list[str] = []
+    await github_client.discover_repos()
+    github_client.http = httpx.AsyncClient(
+        transport=_minting_transport([timedelta(minutes=60)], minted)
+    )
+    provider = GitHubFetchCredentialsProvider(github_client)
+    async with provider.scoped("https://github.com/acme/repo22.git") as creds:
+        assert creds.netrc_file is not None
+        inode = creds.netrc_file.stat().st_ino
+        await creds.ensure_fresh()
+        assert len(minted) == 1  # still fresh: no new mint
+        # The job sat in the queue: the token now has 5 minutes left.
+        github_client._installation_tokens[(22, ("repo22",))].expires = (  # noqa: SLF001
+            datetime.now(tz=UTC) + timedelta(minutes=5)
+        )
+        await creds.ensure_fresh()
+        assert creds.token == minted[-1] == "ghs_token_22_1"
+        assert creds.netrc_file.stat().st_ino == inode
+        assert "password ghs_token_22_1\n" in creds.netrc_file.read_text()
+
+
+@pytest.mark.usefixtures("fresh_work_queue")
+async def test_reconcile_skips_heads_with_queued_change(pool: asyncpg.Pool) -> None:
+    """A head whose change item is still queued or running is not
+    submitted again: on a busy host the periodic catch-up would
+    otherwise queue a second checkout of every backlogged head."""
+    project_id = await insert_project(
+        pool, "inflight", forge="gitea", forge_repo_id="inflight-1"
+    )
+    await insert_build(pool, project_id, commit_sha="old", status="succeeded")
+    project = await RepoStore(pool).by_forge_id("gitea", "inflight-1")
+    assert project is not None
+    heads = [
+        RemoteHead(branch="main", commit_sha="queued", pr_number=1),
+        RemoteHead(branch="main", commit_sha="running", pr_number=2),
+        RemoteHead(branch="main", commit_sha="failed", pr_number=3),
+    ]
+    for sha, status in (("queued", "pending"), ("running", "running")):
+        await pool.execute(
+            "INSERT INTO work_queue (kind, dedup_key, payload, status) "
+            "VALUES ('change', $1, '{}', $2)",
+            change_dedup_key("gitea", "inflight-1", sha),
+            status,
+        )
+    # A failed item left no build: that head is exactly what to catch up.
+    await pool.execute(
+        "INSERT INTO work_queue (kind, dedup_key, payload, status) "
+        "VALUES ('change', $1, '{}', 'failed')",
+        change_dedup_key("gitea", "inflight-1", "failed"),
+    )
+    events: list[object] = []
+
+    class Sink:
+        async def submit(self, event: object) -> None:
+            events.append(event)
+
+    assert await reconcile_repo(pool, project, heads, Sink()) == 1
+    assert [e.commit_sha for e in events] == ["failed"]  # type: ignore[attr-defined]
+
+
+@pytest.mark.usefixtures("fresh_work_queue")
+async def test_catch_up_reconcile_lists_all_open_prs(pool: asyncpg.Pool) -> None:
+    """The periodic catch-up ignores the watermark: a head whose change
+    item failed after hours in the queue was updated long before it,
+    and must still get a build."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/repos/acme/catchup/branches/main":
+            return httpx.Response(200, json={"commit": {"id": "head-main"}})
+        if path == "/api/v1/repos/acme/catchup/pulls":
+            if int(request.url.params.get("page", "1")) > 1:
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 9,
+                        "user": {"login": "alice"},
+                        "head": {"sha": "head-pr9"},
+                        "base": {"ref": "main", "sha": "b"},
+                        "updated_at": "2026-06-09T08:00:00Z",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    project_id = await insert_project(
+        pool, "catchup", forge="gitea", forge_repo_id="catchup-1"
+    )
+    await insert_build(pool, project_id, commit_sha="head-main", status="succeeded")
+    store = RepoStore(pool)
+    await store.set_reconcile_watermark(
+        project_id, datetime(2026, 6, 9, 9, 0, tzinfo=UTC)
+    )
+    project = await store.by_id(project_id)
+    assert project is not None
+    submitted: list[str] = []
+
+    class Service:
+        repo_store = store
+        github = None
+        gitlab = None
+        gitea = gitea_client(handler)
+
+        def __init__(self) -> None:
+            self.pool = pool
+
+        async def submit(self, event: ChangeRequest) -> None:
+            submitted.append(event.commit_sha)
+
+    s: Any = Service()
+    await _reconcile_project(s, project)
+    assert submitted == []  # PR 9 is older than the watermark
+    await _reconcile_project(s, project, all_open=True)
+    assert submitted == ["head-pr9"]

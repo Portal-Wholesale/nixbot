@@ -27,6 +27,7 @@ from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, NullStatusReporter
 from nixbot.forge import DiscoveredRepo
+from nixbot.gitrepo import GitError
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
 from nixbot.status import (
@@ -1486,3 +1487,88 @@ async def test_health_serves_while_startup_blocks(
         runner.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await runner
+
+
+# --- change checkout failures --------------------------------------------
+
+# Nixbot's journal, 2026-12-06: a blobless clone fetching a blob lazily
+# during the PR merge, with an installation token that had expired.
+EXPIRED_TOKEN_MERGE_STDERR = (
+    "fatal: could not read Username for 'https://github.com': "
+    "terminal prompts disabled\n"
+    "fatal: could not fetch 9c1f2e3d4b5a from promisor remote\n"
+)
+
+
+async def _submit_failing_pr_change(
+    service: CIService, stderr: str
+) -> tuple[list[int], RecordingReporter]:
+    """Queue a PR change whose fetch always fails with `stderr`."""
+    pool = service.pool
+    project_id = await seed_project(pool, "http://example/repo")
+    forge_repo_id = await pool.fetchval(
+        "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
+    )
+    fetches: list[int] = []
+
+    async def failing_fetch(*args: Any, **kwargs: Any) -> None:
+        fetches.append(1)
+        raise GitError(["fetch"], 128, stderr)
+
+    service.orchestrator.repos.fetch = failing_fetch  # type: ignore[method-assign]
+    reporter = RecordingReporter()
+    service.orchestrator.reporter = reporter
+    await service.submit(
+        ChangeRequest(
+            forge="github",
+            forge_repo_id=forge_repo_id,
+            branch="main",
+            commit_sha="head-sha",
+            pr_number=7,
+            base_sha="refs/heads/main",
+        )
+    )
+    await service.drain_work()
+    return fetches, reporter
+
+
+async def test_change_checkout_auth_failure_retries_then_fails_visibly(
+    service: CIService,
+) -> None:
+    """A git auth/network failure during checkout is retried with the
+    work queue's backoff. Out of retries, the head gets a failed build
+    and a failed status instead of no build and no checks."""
+    fetches, reporter = await _submit_failing_pr_change(
+        service, EXPIRED_TOKEN_MERGE_STDERR
+    )
+    assert len(fetches) == MAX_WORK_ATTEMPTS
+    item = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE kind = 'change'"
+    )
+    assert (item["status"], item["attempts"]) == ("done", MAX_WORK_ATTEMPTS - 1)
+    build = await service.pool.fetchrow(
+        "SELECT id, status, error, pr_number FROM builds WHERE commit_sha = 'head-sha'"
+    )
+    assert (build["status"], build["pr_number"]) == ("failed", 7)
+    assert "could not read Username" in build["error"]
+    assert reporter.finished == [(build["id"], "failed", 0)]
+
+
+async def test_change_checkout_permanent_git_failure_fails_at_once(
+    service: CIService,
+) -> None:
+    """A git failure about the repository's content does not retry, and
+    is still recorded on the head."""
+    fetches, reporter = await _submit_failing_pr_change(
+        service, "fatal: reference is not a tree: head-sha"
+    )
+    assert len(fetches) == 1
+    item = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE kind = 'change'"
+    )
+    assert (item["status"], item["attempts"]) == ("done", 0)
+    status = await service.pool.fetchval(
+        "SELECT status FROM builds WHERE commit_sha = 'head-sha'"
+    )
+    assert status == "failed"
+    assert len(reporter.finished) == 1
