@@ -537,6 +537,7 @@ async def find_reusable_build(conn: ConnectionLike, *, project_id: int, tree_has
         attribute=row[23],
     )
 
+
 async def find_commit_build(conn: ConnectionLike, *, project_id: int, tree_hash: str | None, attribute: str, commit_sha: str, branch: str) -> models.Build | None:
     row = await conn.fetchrow(FIND_COMMIT_BUILD, project_id, tree_hash, attribute, commit_sha, branch)
     if row is None:
