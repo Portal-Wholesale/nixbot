@@ -807,6 +807,51 @@ async def test_eval_not_reused_across_attributes(
     }
 
 
+NO_REUSE_RULES = 'no_reuse_branches = ["release-candidate/*"]\n'
+
+
+async def test_no_reuse_branch_builds_every_commit_of_a_tree(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    """Two commits with one tree on `no_reuse_branches` branches get
+    their own builds and their own evaluation, though the first
+    evaluation's derivations are still in the store."""
+    first_sha = add_config_commit(upstream, NO_REUSE_RULES)
+    git(upstream, "branch", "release-candidate/a", "main")
+    git(upstream, "commit", "--allow-empty", "-m", "same tree")
+    second_sha = git(upstream, "rev-parse", "HEAD")
+    git(upstream, "branch", "release-candidate/b", "main")
+    eval_runner = FakeEvalRunner([mk_job("a")])
+    orchestrator, _, project = await make_env(
+        eval_runner, FakeExecutor(), name="no-reuse"
+    )
+
+    async def all_valid(paths: list[str]) -> set[str]:
+        return set(paths)
+
+    orchestrator.check_store_paths = all_valid
+
+    async def push(branch: str, sha: str) -> BuildRecord:
+        build = await orchestrator.handle_change_event(
+            ChangeEvent(repo=project, branch=branch, commit_sha=sha)
+        )
+        assert build is not None
+        return build
+
+    candidate_a = await push("release-candidate/a", first_sha)
+    candidate_b = await push("release-candidate/b", second_sha)
+    assert candidate_b.id_ != candidate_a.id_
+    assert candidate_a.tree_hash == candidate_b.tree_hash
+    assert candidate_b.commit_sha == second_sha
+    assert eval_runner.attributes == ["checks", "checks"]
+    assert await build_status(pool, candidate_b.id_) == "succeeded"
+
+    # A redelivered event for the same commit and branch is the same build.
+    again = await push("release-candidate/b", second_sha)
+    assert again.id_ == candidate_b.id_
+    assert eval_runner.attributes == ["checks", "checks"]
+
+
 async def test_push_does_not_attach_to_in_flight_build_of_other_attribute(
     pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
 ) -> None:

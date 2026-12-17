@@ -431,7 +431,12 @@ async def _run_build_inner(  # noqa: PLR0913
     # Reruns enter with a terminal row. Stay pending until a slot is held.
     await db.set_build_status(o.pool, build.id_, BuildStatus.PENDING)
 
-    if await _try_reuse_eval(o, event, build, worktree_path, credentials, stop):
+    # A `no_reuse_branches` build evaluates its own commit: the tree is
+    # the same but derivations may depend on the revision.
+    no_reuse = build.pr_number is None and branch_config.no_reuse(build.branch)
+    if not no_reuse and await _try_reuse_eval(
+        o, event, build, worktree_path, credentials, stop
+    ):
         return
 
     jobs_queue: asyncio.Queue[list[NixEvalJob] | None] = asyncio.Queue()

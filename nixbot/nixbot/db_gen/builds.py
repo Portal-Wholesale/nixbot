@@ -30,6 +30,7 @@ __all__: collections.abc.Sequence[str] = (
     "effects_for_build",
     "effects_summary",
     "eval_job_rows",
+    "find_commit_build",
     "find_completed_eval",
     "find_reusable_build",
     "finish_effect",
@@ -115,6 +116,14 @@ SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
 FIND_REUSABLE_BUILD: typing.Final[str] = """-- name: FindReusableBuild :one
 SELECT id, project_id, number, tree_hash, commit_sha, branch, pr_number, pr_author, status, status_generation, effects_started, error, created_at, started_at, finished_at, eval_warnings, eval_completed, effects_commit_sha, effects_branch, effects_pr_number, eval_duration_ms, actor, merged_pr_number, attribute FROM builds WHERE project_id = $1 AND tree_hash = $2
 AND attribute = $3
+AND status NOT IN ('cancelled', 'failed') ORDER BY id DESC LIMIT 1
+"""
+
+FIND_COMMIT_BUILD: typing.Final[str] = """-- name: FindCommitBuild :one
+SELECT id, project_id, number, tree_hash, commit_sha, branch, pr_number, pr_author, status, status_generation, effects_started, error, created_at, started_at, finished_at, eval_warnings, eval_completed, effects_commit_sha, effects_branch, effects_pr_number, eval_duration_ms, actor, merged_pr_number, attribute FROM builds WHERE project_id = $1 AND tree_hash = $2
+AND attribute = $3
+AND commit_sha = $4
+AND branch = $5
 AND status NOT IN ('cancelled', 'failed') ORDER BY id DESC LIMIT 1
 """
 
@@ -499,6 +508,37 @@ async def lock_build_identity(conn: ConnectionLike, *, key: str) -> None:
 
 async def find_reusable_build(conn: ConnectionLike, *, project_id: int, tree_hash: str | None, attribute: str) -> models.Build | None:
     row = await conn.fetchrow(FIND_REUSABLE_BUILD, project_id, tree_hash, attribute)
+    if row is None:
+        return None
+    return models.Build(
+        id_=row[0],
+        project_id=row[1],
+        number=row[2],
+        tree_hash=row[3],
+        commit_sha=row[4],
+        branch=row[5],
+        pr_number=row[6],
+        pr_author=row[7],
+        status=row[8],
+        status_generation=row[9],
+        effects_started=row[10],
+        error=row[11],
+        created_at=row[12],
+        started_at=row[13],
+        finished_at=row[14],
+        eval_warnings=row[15],
+        eval_completed=row[16],
+        effects_commit_sha=row[17],
+        effects_branch=row[18],
+        effects_pr_number=row[19],
+        eval_duration_ms=row[20],
+        actor=row[21],
+        merged_pr_number=row[22],
+        attribute=row[23],
+    )
+
+async def find_commit_build(conn: ConnectionLike, *, project_id: int, tree_hash: str | None, attribute: str, commit_sha: str, branch: str) -> models.Build | None:
+    row = await conn.fetchrow(FIND_COMMIT_BUILD, project_id, tree_hash, attribute, commit_sha, branch)
     if row is None:
         return None
     return models.Build(

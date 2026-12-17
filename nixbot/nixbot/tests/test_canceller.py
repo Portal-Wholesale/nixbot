@@ -70,6 +70,28 @@ def test_supersede_cancels_old_build() -> None:
     assert not new_event.is_set()
 
 
+def test_other_build_of_same_tree_is_not_a_duplicate() -> None:
+    # A `no_reuse_branches` commit of an identical tree has its own
+    # build: it is registered, not merged into the older one.
+    mgr = CancellationManager()
+    _, old_event = reg(mgr, 1, "tree1", "sha1")
+    outcome, new_event = reg(mgr, 2, "tree1", "sha2")
+    assert outcome == RegisterOutcome.NEW
+    assert old_event.is_set()
+    assert not new_event.is_set()
+    assert mgr.running_commit_for(1, "main") == "sha2"
+
+
+def test_other_context_keeps_its_build_of_same_tree() -> None:
+    # Candidates on two branches never touch each other's builds.
+    mgr = CancellationManager()
+    _, first = reg(mgr, 1, "tree1", "sha1", context="rc/a")
+    outcome, second = reg(mgr, 2, "tree1", "sha2", context="rc/b")
+    assert outcome == RegisterOutcome.NEW
+    assert not first.is_set()
+    assert not second.is_set()
+
+
 def test_duplicate_same_tree_not_cancelled() -> None:
     mgr = CancellationManager()
     _, old_event = reg(mgr, 1, "tree1", "sha1")

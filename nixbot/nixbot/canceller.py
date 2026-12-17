@@ -125,8 +125,14 @@ class CancellationManager:
                 # Identity is the post-merge tree hash and the flake
                 # attribute, never the commit: the same head commit
                 # yields a different tree once the base branch advances.
-                if (old.tree_hash, old.attribute) == (tree_hash, attribute):
-                    # Same content: shared build, nothing to cancel.
+                # A build of a `no_reuse_branches` commit shares content
+                # with an older build of its own, so the build counts too.
+                if (old.build_id, old.tree_hash, old.attribute) == (
+                    build_id,
+                    tree_hash,
+                    attribute,
+                ):
+                    # Same build: shared, nothing to cancel.
                     old.contexts.add(context_key)
                     return RegisterOutcome.DUPLICATE
                 if incoming_is_ancestor_of_running:
