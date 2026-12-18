@@ -301,3 +301,17 @@ def test_resolve_attribute_cms_configuration() -> None:
         fallback = BranchConfig.loads(text)
         assert fallback.resolve_attribute("main", is_pull_request=True) == "checks"
         assert fallback.resolve_attribute("main", is_pull_request=False) == "checks"
+
+
+def test_no_reuse_default_matches_nothing(tmp_path: Path) -> None:
+    config = BranchConfig.load(tmp_path)
+    assert config.no_reuse_branches == []
+    assert not config.no_reuse("release-candidate/1")
+
+
+def test_no_reuse_glob_match() -> None:
+    config = BranchConfig.loads('no_reuse_branches = ["release-candidate/*"]\n')
+    assert config.no_reuse("release-candidate/1")
+    assert config.no_reuse("release-candidate/hotfix/2")
+    assert not config.no_reuse("main")
+    assert not config.no_reuse("release-candidates")

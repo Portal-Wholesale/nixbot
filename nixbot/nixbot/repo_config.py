@@ -75,6 +75,11 @@ class BranchConfig(BaseModel):
     # Push builds of matching branches stop after their first failed
     # attribute. The first rule whose glob matches wins.
     fail_fast_branches: list[FailFastRule] = []
+    # Pushes to matching branches never reuse another build of the same
+    # tree and attribute: each commit gets its own build, eval and
+    # effects run. The first glob that matches wins; a pull request
+    # never matches.
+    no_reuse_branches: list[str] = []
     effects_on_pull_requests: bool = False
     effects_branches: list[str] = []
     # Branch globs whose pushes build, replacing the globally
@@ -101,6 +106,11 @@ class BranchConfig(BaseModel):
                 continue
             return rule.attribute
         return self.attribute
+
+    def no_reuse(self, branch: str) -> bool:
+        """Whether a push to `branch` must build its own commit instead
+        of reusing a build of the same tree."""
+        return any(fnmatch(branch, glob) for glob in self.no_reuse_branches)
 
     def protect_grace(self, branch: str) -> int | None:
         """Seconds after which a push build of `branch` is no longer

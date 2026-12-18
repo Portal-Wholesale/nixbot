@@ -296,6 +296,50 @@ async def test_get_or_create_build_concurrent_per_attribute(postgres_dsn: str) -
         assert {r["attribute"]: r["id"] for r in rows} == by_attribute
 
 
+async def test_get_or_create_build_without_reuse_is_per_commit(
+    pool: asyncpg.Pool,
+) -> None:
+    """`reuse=False` finds only a build of the same commit and branch:
+    a redelivery attaches, another commit of the tree gets a new build,
+    and concurrent redeliveries still create just one."""
+    project_id = await insert_project(pool, "no-reuse")
+    first, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr", "sha1", "rc/a", reuse=False
+    )
+    assert created
+    again, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr", "sha1", "rc/a", reuse=False
+    )
+    assert not created
+    assert again.id_ == first.id_
+    second, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr", "sha2", "rc/a", reuse=False
+    )
+    assert created
+    assert second.id_ != first.id_
+    other_branch, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr", "sha1", "rc/b", reuse=False
+    )
+    assert created
+    assert other_branch.id_ not in {first.id_, second.id_}
+    # A build that failed is rebuilt, as for reusing branches.
+    await pool.execute("UPDATE builds SET status = 'failed' WHERE id = $1", first.id_)
+    retry, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr", "sha1", "rc/a", reuse=False
+    )
+    assert created
+    assert retry.id_ != first.id_
+    # The default still shares one build per tree and attribute.
+    shared, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr2", "sha1", "main"
+    )
+    same, created = await db.get_or_create_build(
+        pool, project_id, "tree-nr2", "sha2", "other"
+    )
+    assert not created
+    assert same.id_ == shared.id_
+
+
 async def test_build_attribute_migration_defaults_to_checks(
     postgres_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

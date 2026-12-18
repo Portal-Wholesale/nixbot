@@ -201,6 +201,28 @@ Effects run for every completed build on an `effects_branches` branch, so with
 protection they run after each protected build finishes, one after another,
 instead of only when a build happens to escape supersede.
 
+By default a push or pull request whose merged tree matches an earlier build
+of the same attribute reuses that build and its result. `no_reuse_branches`
+lists branch globs whose pushes never do: every commit gets its own build,
+evaluation and effects run, even when the tree is identical (for example a
+release candidate re-cut from the same tree, whose derivations depend on the
+revision). Derivations that do not depend on the commit are still substituted
+from the store or cache, so only the revision-dependent ones build again. A
+redelivered event for the same commit and branch still attaches to its build,
+and a failed build is rebuilt as on any branch. Pull requests are never
+matched, and a branch that does not match behaves exactly as before.
+
+```toml
+no_reuse_branches = ["release-candidate/*"]
+```
+
+A newer commit on the same branch supersedes a running build of that branch as
+usual; use `[[protect_running_branches]]` to keep it. Builds on different
+branches never cancel each other. Other branches keep reusing by tree and
+attribute, so give such branches their own `[[attribute_branches]]` attribute
+if a later push of the same tree to another branch must not attach to their
+build.
+
 A `[[fail_fast_branches]]` rule stops a push build after its first failed
 attribute, for branches where one failure already means the build will not be
 promoted. That frees evaluation and build slots sooner and reports the failure

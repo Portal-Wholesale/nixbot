@@ -415,6 +415,8 @@ class Orchestrator:
                 pr_author=event.pr_author,
                 actor=event.actor,
                 attribute=attribute,
+                reuse=event.pr_number is not None
+                or not repo_config.no_reuse(event.branch),
             )
             await self._dispatch_build(
                 event,

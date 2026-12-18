@@ -63,14 +63,28 @@ async def get_or_create_build(  # noqa: PLR0913
     pr_author: str | None = None,
     actor: str | None = None,
     attribute: str = "checks",
+    *,
+    reuse: bool = True,
 ) -> tuple[BuildRecord, bool]:
     """Reuse keyed on post-merge tree hash and attribute across
-    contexts."""
+    contexts. With `reuse=False` only a build of the same commit on the
+    same branch is found (a redelivered event), so another commit of an
+    identical tree gets its own build."""
     async with pool.acquire() as conn, conn.transaction():
         await q.lock_build_identity(conn, key=f"{project_id}:{tree_hash}:{attribute}")
-        row = await q.find_reusable_build(
-            conn, project_id=project_id, tree_hash=tree_hash, attribute=attribute
-        )
+        if reuse:
+            row = await q.find_reusable_build(
+                conn, project_id=project_id, tree_hash=tree_hash, attribute=attribute
+            )
+        else:
+            row = await q.find_commit_build(
+                conn,
+                project_id=project_id,
+                tree_hash=tree_hash,
+                attribute=attribute,
+                commit_sha=commit_sha,
+                branch=branch,
+            )
         if row is not None:
             if pr_number != row.pr_number:
                 if row.pr_number is not None or row.pr_author is not None:

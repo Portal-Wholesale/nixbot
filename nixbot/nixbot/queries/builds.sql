@@ -14,6 +14,17 @@ SELECT * FROM builds WHERE project_id = $1 AND tree_hash = $2
 AND attribute = sqlc.arg(attribute)
 AND status NOT IN ('cancelled', 'failed') ORDER BY id DESC LIMIT 1;
 
+-- name: FindCommitBuild :one
+-- `no_reuse_branches` pushes: only the same commit on the same branch
+-- is the same build, so a redelivered webhook attaches to it while a
+-- new commit of an identical tree gets its own. Same verdict filter as
+-- FindReusableBuild.
+SELECT * FROM builds WHERE project_id = $1 AND tree_hash = $2
+AND attribute = sqlc.arg(attribute)
+AND commit_sha = sqlc.arg(commit_sha)
+AND branch = sqlc.arg(branch)
+AND status NOT IN ('cancelled', 'failed') ORDER BY id DESC LIMIT 1;
+
 -- name: TreeBuilt :one
 -- Tag pushes only: any build of the tree counts, whatever attribute
 -- it covered.
