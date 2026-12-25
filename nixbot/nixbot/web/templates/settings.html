@@ -12,6 +12,7 @@
       <p class="muted">
         Tokens authenticate requests to the <a href="/docs">API</a>
         (<a href="/api/openapi.json">OpenAPI spec</a>).
+        A read-only token is refused by every request that changes state.
       </p>
       {% if new_token %}
         <pre class="error warning">Your new token (shown only once):
@@ -27,12 +28,17 @@
                min="1"
                placeholder="expires in days (optional)"
                aria-label="expires in days (optional)">
+        <select name="scope" aria-label="token scope">
+          <option value="control" selected>read and control</option>
+          <option value="read">read only</option>
+        </select>
         <button>generate token</button>
       </form>
       <div class="table-scroll">
         <table class="builds">
           <tr>
             <th scope="col">name</th>
+            <th scope="col">scope</th>
             <th scope="col">created</th>
             <th scope="col">expires</th>
             <th scope="col"></th>
@@ -40,6 +46,7 @@
           {% for t in tokens %}
             <tr>
               <td>{{ t.name }}</td>
+              <td>{{ "read only" if t.scope == "read" else "read and control" }}</td>
               <td>
                 <time datetime="{{ t.created_at.isoformat() }}" title="{{ t.created_at }}">{{ t.created_at | timeago }}</time>
               </td>
@@ -52,7 +59,7 @@
             </tr>
           {% else %}
             <tr>
-              <td colspan="4" class="empty-state">no tokens</td>
+              <td colspan="5" class="empty-state">no tokens</td>
             </tr>
           {% endfor %}
         </table>

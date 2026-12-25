@@ -2,8 +2,8 @@
 -- (api_tokens.py, forge_tokens.py).
 
 -- name: CreateApiToken :exec
-INSERT INTO api_tokens (user_qualified, name, token_hash, expires_at, groups)
-VALUES ($1, $2, $3, $4, $5);
+INSERT INTO api_tokens (user_qualified, name, token_hash, expires_at, groups, scope)
+VALUES ($1, $2, $3, $4, $5, $6);
 
 -- name: ApiTokenByHash :one
 -- Lazy pruning of expired rows piggybacks on every lookup; the
@@ -12,7 +12,7 @@ VALUES ($1, $2, $3, $4, $5);
 WITH pruned AS (
     DELETE FROM api_tokens WHERE expires_at < now()
 )
-SELECT t.user_qualified, t.expires_at, t.groups
+SELECT t.user_qualified, t.expires_at, t.groups, t.scope
 FROM api_tokens t WHERE t.token_hash = $1;
 
 -- name: ApiTokensForUser :many
@@ -20,7 +20,7 @@ FROM api_tokens t WHERE t.token_hash = $1;
 WITH pruned AS (
     DELETE FROM api_tokens WHERE expires_at < now()
 )
-SELECT t.id, t.name, t.created_at, t.expires_at FROM api_tokens t
+SELECT t.id, t.name, t.created_at, t.expires_at, t.scope FROM api_tokens t
 WHERE t.user_qualified = $1 ORDER BY t.id;
 
 -- name: RevokeApiToken :one

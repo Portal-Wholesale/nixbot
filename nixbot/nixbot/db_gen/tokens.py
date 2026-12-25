@@ -36,6 +36,7 @@ class ApiTokenByHashRow:
     user_qualified: str
     expires_at: datetime.datetime | None
     groups: collections.abc.Sequence[str]
+    scope: str
 
 
 @dataclasses.dataclass()
@@ -44,19 +45,20 @@ class ApiTokensForUserRow:
     name: str
     created_at: datetime.datetime
     expires_at: datetime.datetime | None
+    scope: str
 
 
 CREATE_API_TOKEN: typing.Final[str] = """-- name: CreateApiToken :exec
 
-INSERT INTO api_tokens (user_qualified, name, token_hash, expires_at, groups)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO api_tokens (user_qualified, name, token_hash, expires_at, groups, scope)
+VALUES ($1, $2, $3, $4, $5, $6)
 """
 
 API_TOKEN_BY_HASH: typing.Final[str] = """-- name: ApiTokenByHash :one
 WITH pruned AS (
     DELETE FROM api_tokens WHERE expires_at < now()
 )
-SELECT t.user_qualified, t.expires_at, t.groups
+SELECT t.user_qualified, t.expires_at, t.groups, t.scope
 FROM api_tokens t WHERE t.token_hash = $1
 """
 
@@ -64,7 +66,7 @@ API_TOKENS_FOR_USER: typing.Final[str] = """-- name: ApiTokensForUser :many
 WITH pruned AS (
     DELETE FROM api_tokens WHERE expires_at < now()
 )
-SELECT t.id, t.name, t.created_at, t.expires_at FROM api_tokens t
+SELECT t.id, t.name, t.created_at, t.expires_at, t.scope FROM api_tokens t
 WHERE t.user_qualified = $1 ORDER BY t.id
 """
 
@@ -129,20 +131,20 @@ class QueryResults[T]:
         return self._decode_hook(record)
 
 
-async def create_api_token(conn: ConnectionLike, *, user_qualified: str, name: str, token_hash: str, expires_at: datetime.datetime | None, groups: collections.abc.Sequence[str]) -> None:
-    await conn.execute(CREATE_API_TOKEN, user_qualified, name, token_hash, expires_at, groups)
+async def create_api_token(conn: ConnectionLike, *, user_qualified: str, name: str, token_hash: str, expires_at: datetime.datetime | None, groups: collections.abc.Sequence[str], scope: str) -> None:
+    await conn.execute(CREATE_API_TOKEN, user_qualified, name, token_hash, expires_at, groups, scope)
 
 
 async def api_token_by_hash(conn: ConnectionLike, *, token_hash: str) -> ApiTokenByHashRow | None:
     row = await conn.fetchrow(API_TOKEN_BY_HASH, token_hash)
     if row is None:
         return None
-    return ApiTokenByHashRow(user_qualified=row[0], expires_at=row[1], groups=row[2])
+    return ApiTokenByHashRow(user_qualified=row[0], expires_at=row[1], groups=row[2], scope=row[3])
 
 
 def api_tokens_for_user(conn: ConnectionLike, *, user_qualified: str) -> QueryResults[ApiTokensForUserRow]:
     def _decode_hook(row: asyncpg.Record) -> ApiTokensForUserRow:
-        return ApiTokensForUserRow(id_=row[0], name=row[1], created_at=row[2], expires_at=row[3])
+        return ApiTokensForUserRow(id_=row[0], name=row[1], created_at=row[2], expires_at=row[3], scope=row[4])
 
     return QueryResults(conn, API_TOKENS_FOR_USER, _decode_hook, user_qualified)
 

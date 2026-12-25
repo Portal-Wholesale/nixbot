@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from ..api_tokens import TOKEN_SCOPES  # noqa: TID252
 from ..auth import same_origin  # noqa: TID252
 
 if TYPE_CHECKING:
-    from ..api_tokens import ApiTokenStore  # noqa: TID252
+    from ..api_tokens import ApiTokenStore, TokenScope  # noqa: TID252
     from .app import WebContext
 
 
@@ -32,6 +33,12 @@ def _parse_expiry(expires_days: str) -> datetime | None:
         raise HTTPException(
             status_code=400, detail="expires_days is too large"
         ) from None
+
+
+def _parse_scope(scope: str) -> TokenScope:
+    if scope not in TOKEN_SCOPES:
+        raise HTTPException(status_code=400, detail="scope must be read or control")
+    return scope
 
 
 def create_token_router(
@@ -56,13 +63,16 @@ def create_token_router(
         request: Request,
         name: Annotated[str, Form()] = "",
         expires_days: Annotated[str, Form()] = "",
+        scope: Annotated[str, Form()] = "control",
     ) -> HTMLResponse:
         if not same_origin(request, own_url):
             raise HTTPException(status_code=403, detail="cross-origin request")
         user = await ctx.interactive_user(request)
         if user is None:
             raise HTTPException(status_code=403, detail="login required")
-        token = await store.create(user, name or "unnamed", _parse_expiry(expires_days))
+        token = await store.create(
+            user, name or "unnamed", _parse_expiry(expires_days), _parse_scope(scope)
+        )
         # Shown exactly once.
         return await ctx.render(
             "settings.html",

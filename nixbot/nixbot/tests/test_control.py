@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -12,8 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+from fastapi.routing import iter_route_contexts
 
-from nixbot.api_tokens import ApiTokenStore
+from nixbot.api_tokens import ApiTokenStore, AuthenticatedToken
 from nixbot.auth import AuthzConfig, User
 from nixbot.bootstrap import build_service
 from nixbot.db_gen import builds as builds_q
@@ -22,6 +25,7 @@ from nixbot.executor import attribute_log_path
 from nixbot.service import RetryingReporter, repo_info
 from nixbot.status import StatusPostError, _raise_for_status
 from nixbot.visibility import AccessCache, VisibilityService
+from nixbot.web.app import SAFE_METHODS
 from nixbot.web.control_routes import (
     create_control_api_router,
     create_control_router,
@@ -45,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    import asyncpg
     from fastapi import FastAPI
 
 AUTHZ = AuthzConfig(admins=["github:root"])
@@ -567,8 +572,11 @@ def test_api_token_lifecycle(harness: WebHarness) -> None:
             "SELECT token_hash FROM api_tokens WHERE name = 'laptop'"
         )
         assert token not in stored
-        # Authenticates as owner.
-        assert await store.authenticate(token) == ALICE
+        # Authenticates as owner, with today's full scope by default.
+        assert await store.authenticate(token) == AuthenticatedToken(ALICE, "control")
+        read_only = await store.create(ALICE, "watcher", scope="read")
+        assert read_only.startswith("bnixr_")
+        assert await store.authenticate(read_only) == AuthenticatedToken(ALICE, "read")
         assert await store.authenticate("bnix_wrong") is None
         assert await store.authenticate("malformed") is None
         # Expired token rejected.
@@ -582,6 +590,58 @@ def test_api_token_lifecycle(harness: WebHarness) -> None:
         assert not await store.revoke(ROOT, laptop.id)  # not the owner
         assert await store.revoke(ALICE, laptop.id)
         assert await store.authenticate(token) is None
+
+    harness.run(run())
+
+
+async def _pre_scope_authenticate(pool: asyncpg.Pool, token: str) -> str | None:
+    """ApiTokenStore.authenticate as Nixbot had it before token scopes:
+    the prefix check, then a lookup by hash that ignores the scope."""
+    if not token.startswith("bnix_"):
+        return None
+    row = await pool.fetchrow(
+        "SELECT user_qualified FROM api_tokens WHERE token_hash = $1",
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    return None if row is None else str(row["user_qualified"])
+
+
+def test_read_token_fails_closed_on_pre_scope_code(harness: WebHarness) -> None:
+    """Rolling Nixbot back to a build without scopes must not turn a
+    read token into its owner's full-control token."""
+    pool = harness.ctx.pool
+    store = ApiTokenStore(pool)
+
+    async def run() -> None:
+        control = await store.create(ROOT, "old-code-control")
+        read_only = await store.create(ROOT, "old-code-read", scope="read")
+        # Old code still accepts the tokens it knew, so the check below
+        # is not vacuous.
+        assert await _pre_scope_authenticate(pool, control) == ROOT.qualified
+        assert await _pre_scope_authenticate(pool, read_only) is None
+
+    harness.run(run())
+
+
+def test_token_prefix_must_match_stored_scope(harness: WebHarness) -> None:
+    pool = harness.ctx.pool
+    store = ApiTokenStore(pool)
+
+    async def insert(token: str, scope: str) -> None:
+        await pool.execute(
+            "INSERT INTO api_tokens (user_qualified, name, token_hash, scope)"
+            " VALUES ($1, 'mismatch', $2, $3)",
+            ROOT.qualified,
+            hashlib.sha256(token.encode()).hexdigest(),
+            scope,
+        )
+
+    async def run() -> None:
+        # A control-looking token on a read row, and the reverse.
+        await insert("bnix_stored-as-read", "read")
+        await insert("bnixr_stored-as-control", "control")
+        assert await store.authenticate("bnix_stored-as-read") is None
+        assert await store.authenticate("bnixr_stored-as-control") is None
 
     harness.run(run())
 
@@ -628,6 +688,21 @@ def test_token_creation_with_expiry(harness: WebHarness) -> None:
     assert create({"name": "bad", "expires_days": "x"}).status_code == 400
     assert create({"name": "bad", "expires_days": "-1"}).status_code == 400
     assert create({"name": "bad", "expires_days": "999999999999"}).status_code == 400
+
+
+def test_token_creation_with_scope(harness: WebHarness) -> None:
+    def create(data: dict[str, str]) -> httpx.Response:
+        return harness.post("/settings/tokens", ALICE, data=data)
+
+    store = harness.ctx.token_store
+    assert store is not None
+    assert create({"name": "scoped-ro", "scope": "read"}).status_code == 200
+    assert create({"name": "scoped-default"}).status_code == 200
+    scopes = {t.name: t.scope for t in harness.run(store.list_for(ALICE))}
+    assert scopes["scoped-ro"] == "read"
+    assert scopes["scoped-default"] == "control"
+    assert create({"name": "bad", "scope": "admin"}).status_code == 400
+    assert "read only" in harness.get("/settings", ALICE).text
 
 
 def test_proxy_user_can_manage_api_tokens(harness: WebHarness) -> None:
@@ -695,6 +770,37 @@ def test_api_token_controls_build(harness: WebHarness) -> None:
         headers={"Authorization": "Bearer bnix_invalid"},
     )
     assert bad.status_code == 403
+
+
+def test_read_only_token_reads_but_cannot_control(harness: WebHarness) -> None:
+    """The reads deploy-control uses succeed; control is refused even
+    for a user who may control the build (ALICE is the PR author) and
+    even alongside a session cookie that could."""
+    store = harness.ctx.token_store
+    assert store is not None
+    token = harness.run(store.create(ALICE, "deploy-control", scope="read"))
+    headers = {"Authorization": f"Bearer {token}"}
+    base = "/api/repos/github/acme/widget"
+    for url in (
+        f"{base}/builds?branch=main",
+        f"{base}/builds/1",
+        f"{base}/builds/1/failures",
+    ):
+        assert harness.get(url, headers=headers).status_code == 200, url
+
+    BACKEND.restarted.clear()
+    for user in (None, ROOT):
+        refused = harness.post(
+            "/repos/github/acme/widget/builds/1/restart",
+            user,
+            origin="",
+            headers=headers,
+        )
+        assert refused.status_code == 403
+        assert refused.json() == {"detail": "read-only API token"}
+        api = harness.post(f"{base}/builds/1/restart", origin="", headers=headers)
+        assert api.status_code == 403
+    assert BACKEND.restarted == []
 
 
 # --- service composition smoke test -----------------------------------
@@ -1301,3 +1407,43 @@ def test_api_attr_and_effects_control(harness: WebHarness) -> None:
         == 404
     )
     assert harness.post(f"{base}/effects/restart?kind=comment", ROOT).status_code == 400
+
+
+async def test_read_only_token_refused_by_every_state_changing_route(
+    postgres_dsn: str, tmp_path: Path
+) -> None:
+    """Default-deny: every non-GET route of the fully composed app,
+    enumerated rather than listed, so a route added later is covered
+    without anyone remembering to add it here."""
+    config = make_config(postgres_dsn, tmp_path / "state")
+    service, app = await build_service(config)
+    try:
+        store = app.state.web_context.token_store
+        token = await store.create(ROOT, "read-only-admin", scope="read")
+        headers = {"Authorization": f"Bearer {token}"}
+        checked = set()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://ci.test"
+        ) as client:
+            # Flattened like FastAPI's own OpenAPI generation: included
+            # routers are kept lazily, so app.routes is not flat.
+            for route in iter_route_contexts(app.routes):
+                path_format = route.path_format or ""
+                path = re.sub(r"\{[^}]+\}", "1", path_format)
+                for method in (route.methods or set()) - SAFE_METHODS:
+                    response = await client.request(method, path, headers=headers)
+                    assert response.status_code == 403, (method, path_format)
+                    assert response.json() == {"detail": "read-only API token"}
+                    checked.add((method, path_format))
+        # The enumeration must actually reach the control, admin and
+        # token-management routes, or it proves nothing.
+        assert {
+            ("POST", "/repos/{forge}/{owner}/{name}/builds/{number}/restart"),
+            ("POST", "/api/repos/{forge}/{owner}/{name}/builds/{number}/cancel"),
+            ("POST", "/api/repos/{forge}/{owner}/{name}/enable"),
+            ("POST", "/builds/cancel-all"),
+            ("POST", "/admin/repos/{project_id}/toggle"),
+            ("POST", "/settings/tokens"),
+        } <= checked
+    finally:
+        await service.pool.close()
