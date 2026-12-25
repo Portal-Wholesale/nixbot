@@ -3,8 +3,11 @@
 Tokens are generated in the UI after login, shown exactly once, and
 stored only as SHA-256 hashes. Optional expiry. Revocation deletes the
 row and takes effect immediately. Expired rows are pruned
-opportunistically. A valid token authenticates as its owner for both
-read and control API usage.
+opportunistically. A valid token authenticates as its owner. Its
+scope decides what it may do: a "control" token (the default, and every
+token created before scopes existed) acts for its owner on reads and
+control alike; a "read" token is refused by every state-changing
+request (WebContext.refuse_read_only_writes), whatever its owner may do.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, cast
 
 from .auth import User
 from .db_gen import tokens as q
@@ -22,6 +25,9 @@ if TYPE_CHECKING:
     import asyncpg
 
 TOKEN_PREFIX = "bnix_"  # noqa: S105
+
+TokenScope = Literal["read", "control"]
+TOKEN_SCOPES: tuple[TokenScope, ...] = ("read", "control")
 
 
 def _hash(token: str) -> str:
@@ -34,6 +40,13 @@ class TokenInfo:
     name: str
     created_at: datetime
     expires_at: datetime | None
+    scope: TokenScope
+
+
+@dataclass(frozen=True)
+class AuthenticatedToken:
+    user: User
+    scope: TokenScope
 
 
 class ApiTokenStore:
@@ -41,7 +54,11 @@ class ApiTokenStore:
         self.pool = pool
 
     async def create(
-        self, user: User, name: str, expires_at: datetime | None = None
+        self,
+        user: User,
+        name: str,
+        expires_at: datetime | None = None,
+        scope: TokenScope = "control",
     ) -> str:
         """Returns the plaintext token — the only time it is visible."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
@@ -52,10 +69,11 @@ class ApiTokenStore:
             token_hash=_hash(token),
             expires_at=expires_at,
             groups=list(user.groups),
+            scope=scope,
         )
         return token
 
-    async def authenticate(self, token: str) -> User | None:
+    async def authenticate(self, token: str) -> AuthenticatedToken | None:
         if not token.startswith(TOKEN_PREFIX):
             return None
         # No constant-time comparison needed: the row is looked up BY
@@ -68,7 +86,10 @@ class ApiTokenStore:
         if row.expires_at is not None and row.expires_at < datetime.now(tz=UTC):
             return None
         provider, _, username = row.user_qualified.rpartition(":")
-        return User(provider=provider, username=username, groups=tuple(row.groups))
+        return AuthenticatedToken(
+            user=User(provider=provider, username=username, groups=tuple(row.groups)),
+            scope=cast("TokenScope", row.scope),
+        )
 
     async def list_for(self, user: User) -> list[TokenInfo]:
         rows = await q.api_tokens_for_user(self.pool, user_qualified=user.qualified)
@@ -78,6 +99,7 @@ class ApiTokenStore:
                 name=row.name,
                 created_at=row.created_at,
                 expires_at=row.expires_at,
+                scope=cast("TokenScope", row.scope),
             )
             for row in rows
         ]

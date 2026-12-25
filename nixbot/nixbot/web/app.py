@@ -28,7 +28,15 @@ if TYPE_CHECKING:
 
 from http import HTTPStatus
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -104,6 +112,8 @@ ATTR_GROUPS: dict[str, tuple[str, ...]] = {
     "ignored": ("ignored_failure",),
 }
 INLINE_GROUPS = ("failed", "building")
+# Methods a read-only API token may use. Everything else changes state.
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def _by_group(per_status: dict[str, int]) -> dict[str, int]:
@@ -220,10 +230,27 @@ class WebContext:
     async def _request_user(self, request: Request) -> User | None:
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer ") and self.token_store is not None:
-            return await self.token_store.authenticate(
+            token = await self.token_store.authenticate(
                 auth_header.removeprefix("Bearer ")
             )
+            request.state.bn_token_scope = token.scope if token else None
+            return token.user if token else None
         return await self.interactive_user(request)
+
+    async def refuse_read_only_writes(self, request: Request) -> None:
+        """App-wide dependency: a read-only API token may only read.
+
+        Default-deny by HTTP method rather than a list of control routes,
+        so a route added later is covered without opting in. This relies
+        on GET (and HEAD/OPTIONS) routes never changing state; keep it
+        that way."""
+        if request.method in SAFE_METHODS or not request.headers.get(
+            "authorization", ""
+        ).startswith("Bearer "):
+            return
+        await self.request_user(request)
+        if getattr(request.state, "bn_token_scope", None) == "read":
+            raise HTTPException(status_code=403, detail="read-only API token")
 
     async def render(
         self, template: str, request: Request | None = None, **context: Any
@@ -1019,6 +1046,9 @@ the instance restricts project visibility.
 
 ## Control (Authorization: Bearer <token>; create tokens at /settings)
 
+A read-only token (scope "read only" at /settings) gets 403 from every
+endpoint below and from any other non-GET request.
+
 - POST /api/repos/{forge}/{owner}/{name}/builds/{number}/restart
 - POST /api/repos/{forge}/{owner}/{name}/builds/{number}/cancel
 - POST /api/repos/{forge}/{owner}/{name}/builds/{number}/attrs/{attr}/restart
@@ -1055,8 +1085,15 @@ def create_app(
         finally:
             await broker.stop()
 
-    app = FastAPI(title="nixbot", openapi_url="/api/openapi.json", lifespan=lifespan)
     ctx = WebContext(pool, state_dir)
+    # App-level dependencies also apply to routers bootstrap includes
+    # later (control, tokens, auth, webhooks).
+    app = FastAPI(
+        title="nixbot",
+        openapi_url="/api/openapi.json",
+        lifespan=lifespan,
+        dependencies=[Depends(ctx.refuse_read_only_writes)],
+    )
     app.state.web_context = ctx
     # Exposed so tests can inject NOTIFY payloads.
     app.state.event_broker = broker

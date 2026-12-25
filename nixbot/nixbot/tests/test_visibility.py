@@ -196,6 +196,12 @@ def test_admin_api_token_sees_private(harness: WebHarness) -> None:
         "/repos/github/acme/secret", headers={"Authorization": f"Bearer {token}"}
     )
     assert response.status_code == 200
+    # Scope limits what a token does, not what it sees.
+    read_only = harness.run(ctx.token_store.create(ROOT, "watcher", scope="read"))
+    response = harness.get(
+        "/repos/github/acme/secret", headers={"Authorization": f"Bearer {read_only}"}
+    )
+    assert response.status_code == 200
 
 
 class FailingFetcher:
@@ -370,7 +376,7 @@ def test_api_token_inherits_login_groups(harness: WebHarness) -> None:
         token = harness.run(ctx.token_store.create(creator, "t1"))
         restored = harness.run(ctx.token_store.authenticate(token))
         assert restored is not None
-        assert restored.groups == ("auditors",)
+        assert restored.user.groups == ("auditors",)
 
         url = "/api/repos/github/acme/secret/builds"
         assert harness.get(url).status_code == 404  # anonymous API access
