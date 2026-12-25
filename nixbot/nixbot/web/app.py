@@ -959,6 +959,8 @@ class _PageRoutes:
 
 
 def create_router(ctx: WebContext) -> APIRouter:
+    # GET only, and GET must not change state: read-only API tokens may
+    # call every GET route (WebContext.refuse_read_only_writes).
     router = APIRouter()
     pages = _PageRoutes(ctx)
     html_pages: list[tuple[str, Callable[..., Any]]] = [

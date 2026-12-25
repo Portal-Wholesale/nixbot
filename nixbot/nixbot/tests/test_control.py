@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    import asyncpg
     from fastapi import FastAPI
 
 AUTHZ = AuthzConfig(admins=["github:root"])
@@ -573,6 +575,7 @@ def test_api_token_lifecycle(harness: WebHarness) -> None:
         # Authenticates as owner, with today's full scope by default.
         assert await store.authenticate(token) == AuthenticatedToken(ALICE, "control")
         read_only = await store.create(ALICE, "watcher", scope="read")
+        assert read_only.startswith("bnixr_")
         assert await store.authenticate(read_only) == AuthenticatedToken(ALICE, "read")
         assert await store.authenticate("bnix_wrong") is None
         assert await store.authenticate("malformed") is None
@@ -587,6 +590,58 @@ def test_api_token_lifecycle(harness: WebHarness) -> None:
         assert not await store.revoke(ROOT, laptop.id)  # not the owner
         assert await store.revoke(ALICE, laptop.id)
         assert await store.authenticate(token) is None
+
+    harness.run(run())
+
+
+async def _pre_scope_authenticate(pool: asyncpg.Pool, token: str) -> str | None:
+    """ApiTokenStore.authenticate as Nixbot had it before token scopes:
+    the prefix check, then a lookup by hash that ignores the scope."""
+    if not token.startswith("bnix_"):
+        return None
+    row = await pool.fetchrow(
+        "SELECT user_qualified FROM api_tokens WHERE token_hash = $1",
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    return None if row is None else str(row["user_qualified"])
+
+
+def test_read_token_fails_closed_on_pre_scope_code(harness: WebHarness) -> None:
+    """Rolling Nixbot back to a build without scopes must not turn a
+    read token into its owner's full-control token."""
+    pool = harness.ctx.pool
+    store = ApiTokenStore(pool)
+
+    async def run() -> None:
+        control = await store.create(ROOT, "old-code-control")
+        read_only = await store.create(ROOT, "old-code-read", scope="read")
+        # Old code still accepts the tokens it knew, so the check below
+        # is not vacuous.
+        assert await _pre_scope_authenticate(pool, control) == ROOT.qualified
+        assert await _pre_scope_authenticate(pool, read_only) is None
+
+    harness.run(run())
+
+
+def test_token_prefix_must_match_stored_scope(harness: WebHarness) -> None:
+    pool = harness.ctx.pool
+    store = ApiTokenStore(pool)
+
+    async def insert(token: str, scope: str) -> None:
+        await pool.execute(
+            "INSERT INTO api_tokens (user_qualified, name, token_hash, scope)"
+            " VALUES ($1, 'mismatch', $2, $3)",
+            ROOT.qualified,
+            hashlib.sha256(token.encode()).hexdigest(),
+            scope,
+        )
+
+    async def run() -> None:
+        # A control-looking token on a read row, and the reverse.
+        await insert("bnix_stored-as-read", "read")
+        await insert("bnixr_stored-as-control", "control")
+        assert await store.authenticate("bnix_stored-as-read") is None
+        assert await store.authenticate("bnixr_stored-as-control") is None
 
     harness.run(run())
 

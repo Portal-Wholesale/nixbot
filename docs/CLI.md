@@ -76,7 +76,8 @@ Log in to the web UI of your instance and create one under **Settings**
 above or export it. A token's scope is chosen at creation: **read and control**
 acts as you for everything, **read only** reads what you can see (private
 repositories included) and is refused with 403 by every request that changes
-state, so scripts that only watch builds cannot restart or cancel them:
+state, so scripts that only watch builds cannot restart or cancel them. Read-only
+tokens start with `bnixr_` instead of `bnix_`:
 
 ```console
 export NIXBOT_TOKEN=bnix_...

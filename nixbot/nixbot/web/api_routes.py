@@ -212,6 +212,8 @@ async def _build_or_404(  # noqa: PLR0913
 
 
 def create_api_router(ctx: WebContext) -> APIRouter:
+    # GET only, and GET must not change state: read-only API tokens may
+    # call every GET route (WebContext.refuse_read_only_writes).
     router = APIRouter(prefix="/api", tags=["api"])
 
     @router.get("/repos", response_model=list[Repo])

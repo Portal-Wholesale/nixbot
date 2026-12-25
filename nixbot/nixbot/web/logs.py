@@ -1127,6 +1127,8 @@ _BASE = "/repos/{forge}/{owner:owner}/{name:segment}/builds/{number}"
 
 
 def create_log_router(ctx: WebContext, registry: LogRegistry) -> APIRouter:
+    # GET only, and GET must not change state: read-only API tokens may
+    # call every GET route (WebContext.refuse_read_only_writes).
     router = APIRouter()
     routes = _LogRoutes(ctx, registry)
     # :path converters: attribute names may contain slashes. Route
@@ -1168,6 +1170,8 @@ def create_log_router(ctx: WebContext, registry: LogRegistry) -> APIRouter:
 
 def create_log_api_router(ctx: WebContext, registry: LogRegistry) -> APIRouter:
     """JSON/plain-text log endpoints of the documented /api surface."""
+    # GET only, and GET must not change state: read-only API tokens may
+    # call every GET route (WebContext.refuse_read_only_writes).
     router = APIRouter(tags=["api"])
     routes = _LogRoutes(ctx, registry)
     base = f"/api{_BASE}"
